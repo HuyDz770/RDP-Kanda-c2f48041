@@ -1,14 +1,21 @@
 import ctypes
+import io
 import os
+import platform
 import signal
 import subprocess
-import platform
+import sys
 from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import mss
 import mss.tools
 import psutil
 import pyautogui
+from PIL import ImageGrab
 from fastmcp import FastMCP
 from fastmcp.utilities.types import Image
 
@@ -57,7 +64,14 @@ def run_cli(
         if shell.lower() == "cmd":
             args = ["cmd.exe", "/c", command]
         else:
-            args = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]
+            args = [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                command,
+            ]
 
         res = subprocess.run(
             args,
@@ -91,12 +105,18 @@ def run_admin(command: str, timeout: int = 60) -> dict:
 @mcp.tool()
 def capture_screen(monitor: int = 1) -> Image:
     """Chụp màn hình Windows Desktop và trả về ảnh PNG."""
-    with mss.mss() as sct:
-        monitors = sct.monitors
-        idx = monitor if 0 <= monitor < len(monitors) else 1
-        sct_img = sct.grab(monitors[idx])
-        png_bytes = mss.tools.to_png(sct_img.rgb, sct_img.size)
-        return Image(data=png_bytes, format="png")
+    try:
+        with mss.mss() as sct:
+            monitors = sct.monitors
+            idx = monitor if 0 <= monitor < len(monitors) else 1
+            sct_img = sct.grab(monitors[idx])
+            png_bytes = mss.tools.to_png(sct_img.rgb, sct_img.size)
+            return Image(data=png_bytes, format="png")
+    except Exception:
+        img = ImageGrab.grab(all_screens=True)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return Image(data=buf.getvalue(), format="png")
 
 
 @mcp.tool()
