@@ -1,9 +1,15 @@
 import os
+import queue
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
@@ -22,35 +28,57 @@ def ensure_ssh_key() -> Path:
     return key_path
 
 
-def wait_for_url(proc: subprocess.Popen, pattern: str, timeout: int = 25, reject_429: bool = False):
+def start_reader_thread(proc: subprocess.Popen) -> queue.Queue:
+    """Đọc liên tục stdout của tunnel bằng daemon thread để không bao giờ bị nghẽn pipe."""
+    q: queue.Queue = queue.Queue()
+
+    def _reader():
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                clean = ANSI_RE.sub("", line).strip()
+                if clean:
+                    print(f"[tunnel] {clean}", flush=True)
+                    q.put(clean)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    return q
+
+
+def wait_for_url(
+    proc: subprocess.Popen,
+    q: queue.Queue,
+    pattern: str,
+    timeout: int = 25,
+    reject_429: bool = False,
+):
     regex = re.compile(pattern)
-    start = time.time()
-    lines = []
-    # Đọc từng dòng từ stdout của tunnel
-    while time.time() - start < timeout:
-        if proc.poll() is not None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None and q.empty():
             break
-        line = proc.stdout.readline()
-        if not line:
-            time.sleep(0.2)
+        try:
+            line = q.get(timeout=0.5)
+        except queue.Empty:
             continue
-        clean = ANSI_RE.sub("", line).strip()
-        if clean:
-            lines.append(clean)
-            print(f"[tunnel] {clean}", flush=True)
-        if reject_429 and "429" in clean:
-            return None, lines
-        m = regex.search(clean)
+
+        if reject_429 and "429" in line:
+            return None
+
+        m = regex.search(line)
         if m:
             url = m.group(0)
             if "localhost.run/docs" in url or "admin.localhost.run" in url:
                 continue
-            return url, lines
-    return None, lines
+            return url
+    return None
 
 
 def start_cf_named(cf_exe: str, token: str, url: str):
     if not token or not url:
+        print("Cảnh báo: Chưa cấu hình đủ CF_TUNNEL_TOKEN và CF_TUNNEL_URL.", flush=True)
         return None, None
     print("Đang khởi chạy Cloudflare Named Tunnel...", flush=True)
     proc = subprocess.Popen(
@@ -61,6 +89,7 @@ def start_cf_named(cf_exe: str, token: str, url: str):
         encoding="utf-8",
         errors="replace",
     )
+    start_reader_thread(proc)
     time.sleep(5)
     if proc.poll() is None:
         return proc, url.rstrip("/")
@@ -78,8 +107,10 @@ def start_cf_quick(cf_exe: str, port: int):
         encoding="utf-8",
         errors="replace",
     )
-    url, _ = wait_for_url(
+    q = start_reader_thread(proc)
+    url = wait_for_url(
         proc,
+        q,
         r"https://[a-zA-Z0-9-]+\.trycloudflare\.com",
         timeout=20,
         reject_429=True,
@@ -112,7 +143,8 @@ def start_pinggy(port: int):
         encoding="utf-8",
         errors="replace",
     )
-    url, _ = wait_for_url(proc, r"https://[a-zA-Z0-9.-]+\.pinggy\.link", timeout=25)
+    q = start_reader_thread(proc)
+    url = wait_for_url(proc, q, r"https://[a-zA-Z0-9.-]+\.pinggy\.link", timeout=25)
     if url:
         return proc, url
     proc.terminate()
@@ -140,8 +172,10 @@ def start_localhost_run(port: int):
         encoding="utf-8",
         errors="replace",
     )
-    url, _ = wait_for_url(
+    q = start_reader_thread(proc)
+    url = wait_for_url(
         proc,
+        q,
         r"https://[a-zA-Z0-9-]+\.(lhr\.life|lhrtunnel\.link|localhost\.run)",
         timeout=25,
     )
@@ -160,10 +194,11 @@ def main():
     cf_url = os.environ.get("CF_TUNNEL_URL", "")
 
     # 1. Khởi chạy MCP Server
+    print("Đang khởi chạy Windows MCP Server...", flush=True)
     mcp_proc = subprocess.Popen([sys.executable, "scripts/mcp_server.py"])
     time.sleep(3)
     if mcp_proc.poll() is not None:
-        print("Lỗi: MCP Server không thể khởi động!", file=sys.stderr)
+        print(f"Lỗi: MCP Server thoát sớm với mã {mcp_proc.returncode}!", file=sys.stderr, flush=True)
         sys.exit(1)
 
     # 2. Khởi chạy Tunnel theo provider
@@ -191,7 +226,7 @@ def main():
 
     if not tunnel_url:
         mcp_proc.terminate()
-        print("Lỗi: Không khởi tạo được Tunnel nào!", file=sys.stderr)
+        print("Lỗi: Không khởi tạo được Tunnel nào!", file=sys.stderr, flush=True)
         sys.exit(1)
 
     endpoint = f"{tunnel_url}/mcp"
@@ -208,10 +243,13 @@ def main():
             f.write(f"- **Provider:** `{provider}`\n")
             f.write(f"- **Thời gian tối đa:** `{duration_min}` phút\n")
 
-    # 3. Giữ tiến trình chạy đến khi hết giờ hoặc MCP Server bị tắt bằng stop_session
+    # 3. Giữ tiến trình chạy đến khi hết giờ, tunnel chết, hoặc MCP Server bị tắt bằng stop_session
     end_time = time.time() + duration_min * 60
     try:
         while time.time() < end_time and mcp_proc.poll() is None:
+            if tunnel_proc and tunnel_proc.poll() is not None:
+                print("Cảnh báo: Tiến trình Tunnel đã đóng!", file=sys.stderr, flush=True)
+                break
             time.sleep(5)
     finally:
         if tunnel_proc and tunnel_proc.poll() is None:
