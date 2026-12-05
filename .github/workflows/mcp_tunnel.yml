@@ -3,6 +3,17 @@ name: MCP Tunnel • Sandbox tools for AI Agents
 on:
   workflow_dispatch:
     inputs:
+      tunnel_provider:
+        description: "Chọn loại Tunnel (auto sẽ thử Cloudflare -> Pinggy -> localhost.run)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - cloudflare_named
+          - cloudflare_quick
+          - pinggy
+          - localhost_run
       duration_minutes:
         description: "Thời gian giữ tunnel hoạt động (tối đa 350 phút)"
         required: true
@@ -11,7 +22,7 @@ on:
 
 jobs:
   mcp-tunnel:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 355
 
     steps:
@@ -23,92 +34,30 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install system tools (Xvfb, GUI, xdotool)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb fluxbox xdotool x11-utils
-
       - name: Install Python dependencies
         run: |
-          pip install --no-cache-dir fastmcp mss psutil
+          pip install --no-cache-dir fastmcp mss psutil pyautogui pillow
 
-      - name: Install cloudflared
+      - name: Download cloudflared for Windows
+        if: ${{ inputs.tunnel_provider == 'auto' || inputs.tunnel_provider == 'cloudflare_named' || inputs.tunnel_provider == 'cloudflare_quick' }}
+        shell: pwsh
         run: |
-          curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
-          chmod +x cloudflared
-          sudo mv cloudflared /usr/local/bin/cloudflared
-          cloudflared --version
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "cloudflared.exe"
+          .\cloudflared.exe --version
 
-      - name: Start Virtual Display, MCP Server & Cloudflare Tunnel
+      - name: Start Windows MCP Server & Tunnel
+        shell: pwsh
         env:
           MCP_AUTH_TOKEN: ${{ secrets.MCP_AUTH_TOKEN }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          CF_TUNNEL_URL: ${{ secrets.CF_TUNNEL_URL }}
+          TUNNEL_PROVIDER: ${{ inputs.tunnel_provider }}
+          DURATION_MIN: ${{ inputs.duration_minutes }}
+          CF_EXE: "${{ github.workspace }}\\cloudflared.exe"
           MCP_PORT: "8000"
-          DISPLAY: ":99"
-          DURATION_MIN: ${{ github.event.inputs.duration_minutes }}
         run: |
-          if [ -z "$MCP_AUTH_TOKEN" ]; then
-            echo "Lỗi: Bạn chưa cấu hình Secret MCP_AUTH_TOKEN trong GitHub Repository!"
+          if ([string]::IsNullOrEmpty($env:MCP_AUTH_TOKEN)) {
+            Write-Error "Thiếu Secret MCP_AUTH_TOKEN!"
             exit 1
-          fi
-
-          # 1. Khởi chạy màn hình ảo 1280x800 + Window Manager nhẹ
-          Xvfb :99 -screen 0 1280x800x24 > /tmp/xvfb.log 2>&1 &
-          sleep 2
-          fluxbox > /tmp/fluxbox.log 2>&1 &
-
-          # 2. Khởi chạy MCP Server ở background
-          python scripts/mcp_server.py > /tmp/mcp_server.log 2>&1 &
-          MCP_PID=$!
-          sleep 3
-
-          # Kiểm tra MCP server còn sống không
-          if ! kill -0 $MCP_PID 2>/dev/null; then
-            echo "MCP Server khởi động thất bại:"
-            cat /tmp/mcp_server.log
-            exit 1
-          fi
-
-          # 3. Khởi chạy Cloudflare Quick Tunnel
-          cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
-          CF_PID=$!
-
-          # 4. Chờ và trích xuất URL trycloudflare.com
-          TUNNEL_URL=""
-          for i in $(seq 1 30); do
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
-            if [ -n "$TUNNEL_URL" ]; then
-              break
-            fi
-            sleep 1
-          done
-
-          if [ -z "$TUNNEL_URL" ]; then
-            echo "Không lấy được Cloudflare Tunnel URL:"
-            cat /tmp/cloudflared.log
-            exit 1
-          fi
-
-          MCP_ENDPOINT="${TUNNEL_URL}/mcp"
-
-          # In ra console & GitHub Step Summary
-          echo "=========================================="
-          echo "MCP Endpoint: $MCP_ENDPOINT"
-          echo "=========================================="
-
-          {
-            echo "## Cloudflare Temporary MCP Server đã sẵn sàng"
-            echo "- **MCP Endpoint (Streamable HTTP):** \`$MCP_ENDPOINT\`"
-            echo "- **Authorization Header:** \`Bearer <MCP_AUTH_TOKEN>\`"
-            echo "- **Thời gian tồn tại tối đa:** \`$DURATION_MIN\` phút"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          # 5. Giữ tiến trình chạy theo duration hoặc đến khi stop_session() được gọi
-          DURATION_SEC=$((DURATION_MIN * 60))
-          ELAPSED=0
-          while kill -0 $MCP_PID 2>/dev/null && [ $ELAPSED -lt $DURATION_SEC ]; do
-            sleep 5
-            ELAPSED=$((ELAPSED + 5))
-          done
-
-          kill $CF_PID 2>/dev/null || true
-          kill $MCP_PID 2>/dev/null || true
+          }
+          python scripts/tunnel_runner.py
