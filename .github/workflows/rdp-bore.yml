@@ -1,0 +1,212 @@
+name: Kanda RDP (FRP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      quick_test:
+        description: "Run 5-minute test"
+        type: boolean
+        default: false
+      runtime_minutes:
+        description: "Runtime (max 360; default 355)"
+        required: false
+        default: "355"
+      rdp_count:
+        description: "How many RDP instances (1-4)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+  actions: write
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.mk.outputs.matrix }}
+    steps:
+      - id: mk
+        run: |
+          $n = [int]"${{ inputs.rdp_count }}"; if ($n -lt 1) { $n = 1 }; if ($n -gt 4) { $n = 4 }
+          $inc = @(); for ($i=1; $i -le $n; $i++){ $inc += @{ id = $i } }
+          "matrix=$(@{ include = $inc } | ConvertTo-Json -Compress)" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+  rdp:
+    needs: setup
+    runs-on: windows-latest
+    strategy:
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+      max-parallel: 4
+    timeout-minutes: 370
+    env:
+      RDP_USER: Kandagawa
+      RDP_PASS: Kandagw@12345
+    steps:
+
+      - name: Decide hostname
+        run: |
+          if ("${{ inputs.rdp_count }}" -gt 1) { $hn = "kanda${{ matrix.id }}" } else { $hn = "kanda" }
+          "RDP_HOSTNAME=$hn" | Out-File -Append $env:GITHUB_ENV
+          Write-Host "Hostname: $hn"
+
+      - name: Enable RDP user + firewall
+        run: |
+          $secFile = "$env:TEMP\secedit.cfg"; $secNew = "$env:TEMP\secedit_new.cfg"
+          secedit /export /cfg $secFile /quiet 2>$null
+          if (Test-Path $secFile) {
+            (Get-Content $secFile) -replace 'PasswordComplexity = 1','PasswordComplexity = 0' -replace 'MinimumPasswordLength = \d+','MinimumPasswordLength = 0' | Set-Content $secNew
+            secedit /configure /db secedit.sdb /cfg $secNew /quiet 2>$null
+          }
+          $u=$env:RDP_USER; $p=$env:RDP_PASS
+          $sec = ConvertTo-SecureString $p -AsPlainText -Force
+          if (-not (Get-LocalUser -Name $u -EA SilentlyContinue)) {
+            New-LocalUser -Name $u -Password $sec -AccountNeverExpires
+            Add-LocalGroupMember -Group "Administrators" -Member $u
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member $u
+          } else {
+            Set-LocalUser -Name $u -Password $sec -AccountNeverExpires
+            Enable-LocalUser -Name $u
+            Add-LocalGroupMember -Group "Administrators" -Member $u -EA SilentlyContinue
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member $u -EA SilentlyContinue
+          }
+          Set-ItemProperty "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name fDenyTSConnections -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" | Out-Null
+
+      - name: Tune RDP + graphics performance
+        run: |
+          try {
+            reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" /v VisualFXSetting /t REG_DWORD /d 2 /f | Out-Null
+            reg add "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" /v fAllowFontSmoothing /t REG_DWORD /d 0 /f | Out-Null
+            reg add "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" /v fDisableAnimations /t REG_DWORD /d 1 /f | Out-Null
+            reg add "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations" /v AllowFontSmoothing /t REG_DWORD /d 0 /f | Out-Null
+            reg add "HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl" /v Win32PrioritySeparation /t REG_DWORD /d 38 /f | Out-Null
+            reg add "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" /v HwSchMode /t REG_DWORD /d 2 /f | Out-Null
+            Set-MpPreference -DisableRealtimeMonitoring $true -EA SilentlyContinue
+            Set-MpPreference -DisableBehaviorMonitoring $true -EA SilentlyContinue
+            Set-MpPreference -DisableScanOnRealtimeEnable $true -EA SilentlyContinue
+            Set-MpPreference -DisableIOAVProtection $true -EA SilentlyContinue
+            Stop-Service -Name WinDefend -Force -EA SilentlyContinue
+            Stop-Service -Name WdNisSvc -Force -EA SilentlyContinue
+            $svcs = @("AzureArcSysTray","bfe","DiagTrack","WSearch","SysMain","DPS","TabletInputService","WMPNetworkSvc")
+            foreach($svc in $svcs){ Stop-Service -Name $svc -Force -EA SilentlyContinue; Set-Service -Name $svc -StartupType Disabled -EA SilentlyContinue }
+            reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v EnableTransparency /t REG_DWORD /d 0 /f | Out-Null
+            Write-Host "[+] RDP + graphics performance tuned"
+          } catch { Write-Host ("[!] Tune lỗi: " + $_.Exception.Message) }
+
+      - name: Remove bloatware + desktop shortcuts (Unity Hub, R)
+        run: |
+          Stop-Process -Name "Unity Hub" -Force -EA SilentlyContinue
+          Stop-Process -Name "unityhub" -Force -EA SilentlyContinue
+          Stop-Process -Name "Rgui" -Force -EA SilentlyContinue
+          Stop-Process -Name "Rterm" -Force -EA SilentlyContinue
+          $dirs=@("$env:ProgramFiles\Unity Hub","$env:LOCALAPPDATA\Unity Hub","$env:APPDATA\UnityHub","$env:ProgramData\Unity Hub","$env:LOCALAPPDATA\Programs\Unity Hub")
+          foreach($x in $dirs){ if(Test-Path $x){ Remove-Item $x -Recurse -Force -EA SilentlyContinue } }
+          $desktops = @("$env:PUBLIC\Desktop", "$env:PUBLIC\Public Desktop", "$env:USERPROFILE\Desktop")
+          $targets = @("Unity Hub", "R 4.6.1", "R 4.4", "Rgui")
+          foreach($d in $desktops){
+            if(Test-Path $d){
+              Get-ChildItem -Path $d -Filter *.lnk -EA SilentlyContinue | ForEach-Object {
+                $nm = $_.BaseName
+                foreach($t in $targets){ if($nm -like "*$t*"){ Remove-Item $_.FullName -Force -EA SilentlyContinue; Write-Host "[+] Xoá shortcut: $($_.Name)" } }
+              }
+            }
+          }
+          Write-Host "[+] Bloatware + shortcuts cleanup done"
+
+      - name: FRP tunnel 3389 (server tự cấp port) + publish endpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $mins = if ("${{ inputs.quick_test }}" -eq "true") { 5 } else { [int]"${{ inputs.runtime_minutes }}" }
+          if ($mins -gt 360) { $mins = 360 }
+          $deadline = (Get-Date).AddMinutes($mins)
+          $rid = [int]"${{ matrix.id }}"
+          $hdr = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
+          $zip = "$env:TEMP\frp.zip"
+          Invoke-WebRequest -Uri "https://github.com/fatedier/frp/releases/download/v0.58.1/frp_0.58.1_windows_amd64.zip" -OutFile $zip -TimeoutSec 180
+          Expand-Archive $zip -DestinationPath "$env:TEMP\frp" -Force
+          $frpc = (Get-ChildItem "$env:TEMP\frp" -Recurse -Filter frpc.exe | Select-Object -First 1).FullName
+          # KHONG dat remotePort -> server tu cap port con trong (khong bao gio trung)
+          $cfg = "$env:TEMP\frpc.toml"
+          @(
+            "serverAddr = `"frp.freefrp.net`"",
+            "serverPort = 7000",
+            "auth.method = `"token`"",
+            "auth.token = `"freefrp.net`"",
+            "loginFailExit = false",
+            "webServer.addr = `"127.0.0.1`"",
+            "webServer.port = 7400",
+            "[[proxies]]",
+            "name = `"kanda-rdp-$rid-$($env:GITHUB_RUN_ID)`"",
+            "type = `"tcp`"",
+            "localIP = `"127.0.0.1`"",
+            "localPort = 3389"
+          ) | Set-Content $cfg -Encoding utf8
+
+          function Publish($ep) {
+            try {
+              $api = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/contents/rdp-ports/$($env:GITHUB_RUN_ID)-$rid.txt"
+              $sha = $null
+              try { $sha = (Invoke-RestMethod -Uri $api -Headers $hdr -ErrorAction SilentlyContinue).sha } catch { $sha = $null }
+              $body = @{ message = "rdp endpoint $ep"; content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ep)) }
+              if ($sha) { $body.sha = $sha }
+              Invoke-RestMethod -Uri $api -Method Put -Headers $hdr -ContentType "application/json" -Body ($body | ConvertTo-Json) | Out-Null
+              Write-Host "[frp] published $ep"
+            } catch { Write-Host "[frp] publish loi: $($_.Exception.Message)" }
+          }
+          function TestTcp([string]$h, [int]$p) {
+            try {
+              $c = New-Object System.Net.Sockets.TcpClient
+              $t = $c.ConnectAsync($h, $p)
+              if ($t.Wait(8000) -and $c.Connected) { $c.Close(); return $true }
+              $c.Close(); return $false
+            } catch { return $false }
+          }
+
+          $proc = $null
+          $published = $null
+          while ((Get-Date) -lt $deadline) {
+            if ($proc -and -not $proc.HasExited -and $published) { Start-Sleep -Seconds 20; continue }
+            if ($published -and $proc.HasExited) { Write-Host "[frp] tunnel chet -> dung lai"; $published = $null }
+            if (-not $proc -or $proc.HasExited) {
+              Write-Host "[frp] khoi dong frpc..."
+              $proc = Start-Process -FilePath $frpc -ArgumentList @("-c",$cfg) -PassThru -WindowStyle Hidden -RedirectStandardOutput "$env:TEMP\frpc.out" -RedirectStandardError "$env:TEMP\frpc.err"
+            }
+            $ep = $null
+            for ($i=0; $i -lt 20; $i++) {
+              Start-Sleep -Seconds 1
+              try {
+                $st = Invoke-RestMethod -Uri "http://127.0.0.1:7400/api/status" -TimeoutSec 5
+                $ra = ($st.tcp | Where-Object { $_.status -eq "running" } | Select-Object -First 1).remote_addr
+                if ($ra -match "^([A-Za-z0-9\.\-]+):(\d+)$") { $ep = "$($Matches[1]):$($Matches[2])"; break }
+              } catch { }
+              if ($proc.HasExited) { break }
+            }
+            if ($ep) {
+              $h = ($ep -split ":")[0]; $p = [int](($ep -split ":")[1])
+              if (TestTcp $h $p) {
+                $published = $ep
+                Write-Host "======================================================"
+                Write-Host "  RDP READY"
+                Write-Host "  Endpoint : $ep"
+                Write-Host "  User     : $env:RDP_USER"
+                Write-Host "  Pass     : $env:RDP_PASS"
+                Write-Host "======================================================"
+                "### RDP READY - mstsc: **$ep** (user $env:RDP_USER)" | Out-File -Append $env:GITHUB_STEP_SUMMARY -Encoding utf8
+                Publish $ep
+              } else {
+                Write-Host "[frp] endpoint $ep chua mo duoc, thu lai"
+                if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -EA SilentlyContinue }
+              }
+            } else {
+              Write-Host "[frp] chua co remote_addr, thu lai"
+              if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -EA SilentlyContinue }
+              Start-Sleep -Seconds 5
+            }
+          }
+          Write-Host "[frp] het runtime, ket thuc"
